@@ -28,9 +28,8 @@
 //! and parses `[dbc]` out of it directly. Adding the section to `M1ToolsConfig`
 //! would be a cross-repo change to `m1-workspace`; re-reading one small config
 //! file once per invocation is not worth that, and it keeps the DBC schema
-//! owned by the tool that understands it. `toml` is pulled in for this module
-//! alone, and the crate's no-serde stance is intact: `[dbc]` is navigated as a
-//! [`toml::Table`], never deserialised into a derived type.
+//! owned by the tool that understands it. This reader navigates `[dbc]` as a
+//! [`toml::Table`] so unrelated tool settings stay out of the export schema.
 
 use crate::ExportError;
 use m1_workspace::config::{M1ToolsConfig, TOOLS_CONFIG_FILE};

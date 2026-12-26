@@ -151,6 +151,14 @@ pub struct M1Signal {
 /// [`ExportError::Invalid`] if a CAN component is unusable — a numeric attribute
 /// that will not parse, or a message/signal with no `<Props>`.
 pub fn parse_m1dbc(bytes: &[u8], file_stem: &str) -> Result<M1DbcFile, ExportError> {
+    parse_m1dbc_with_options(bytes, file_stem, false)
+}
+
+pub(crate) fn parse_m1dbc_with_options(
+    bytes: &[u8],
+    file_stem: &str,
+    reject_duplicate_message_props: bool,
+) -> Result<M1DbcFile, ExportError> {
     // DIVERGENCE from the Python reference (`raw.decode("cp1252")`, an
     // *unconditional* Windows-1252 decode): `m1_workspace::decode` is UTF-8
     // first with a Windows-1252 fallback. AGENTS.md mandates that every MoTeC
@@ -207,6 +215,17 @@ pub fn parse_m1dbc(bytes: &[u8], file_stem: &str) -> Result<M1DbcFile, ExportErr
                 duplicate_message_paths.push(name.to_string());
             }
             let props = props_of(*comp, "message", name)?;
+            if reject_duplicate_message_props
+                && comp
+                    .children()
+                    .filter(|n| n.has_tag_name("Props"))
+                    .nth(1)
+                    .is_some()
+            {
+                return Err(ExportError::Invalid(format!(
+                    "message '{name}': multiple <Props> elements"
+                )));
+            }
             let Some(can_id) = props.attribute("CANId") else {
                 skipped.push(format!("message '{name}' (no CANId)"));
                 continue;
