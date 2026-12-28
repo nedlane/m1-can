@@ -294,8 +294,8 @@ dependencies = [
 
 [[package]]
 name = "m1-typecheck"
-version = "0.52.0"
-source = "git+https://github.com/C-Nucifora/m1-typecheck.git?tag=v0.52.0#d63f2cc39ad04586ae2ad2fcc8e244f24cb6f8d0"
+version = "0.52.1"
+source = "git+https://github.com/C-Nucifora/m1-typecheck.git?tag=v0.52.1#11d2adf741c573840549ddc37b68c3c1c40dfe98"
 dependencies = [
  "clap",
  "m1-core",
