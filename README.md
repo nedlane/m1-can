@@ -203,13 +203,15 @@ without regenerating, which is how an export silently goes stale.
 
 ## Self-verification
 
-Every run verifies its own work, so a bad export fails loudly rather than
-shipping:
+Generation and `--check` validate the frame identifier, payload layout,
+byte order, scaling, signal types, names and node identifiers. A malformed
+source fails before the writer replaces a previous export.
 
-- the messages and signals **written** must equal the **convertible** count
-  taken by an independent second walk of the source; and
-- re-reading the written file with a **third-party DBC parser** (`can-dbc`) must
-  reproduce those same counts.
+An independent source walk counts convertible messages and signals. The
+`can-dbc` parser checks the generated text against the source model before
+and after writing. The comparison covers identifiers, payload sizes,
+transmitters, receivers, bit fields, signedness, floating-point declarations,
+units and scale factors.
 
 The report names every skipped component and why — the `VECTOR INDEPENDENT SIG
 MSG` container and its orphan signals, a message with no `CANId`, and the file's

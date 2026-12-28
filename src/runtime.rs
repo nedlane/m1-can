@@ -793,7 +793,10 @@ fn runtime_signal(
     })
 }
 
-fn message_format(source_path: &str, message: &M1Message) -> Result<CanFrameFormat, String> {
+pub(crate) fn message_format(
+    source_path: &str,
+    message: &M1Message,
+) -> Result<CanFrameFormat, String> {
     let format = match message.id_type.as_str() {
         "Standard" => CanFrameFormat::Standard,
         "Extended" => CanFrameFormat::Extended,
