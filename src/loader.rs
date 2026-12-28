@@ -7,7 +7,7 @@
 //! this module does the same so an agent gets the same model as the CLI.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use m1_typecheck::parsed::{self, ParsedScript};
 use m1_typecheck::project::Project;
@@ -152,8 +152,13 @@ fn load_calibration(
     Ok(values)
 }
 
-fn script_key(name: &str) -> String {
-    name.replace('\\', "/").to_ascii_lowercase()
+// Keep the declared spelling for symbol lookup. Compare paths lexically so
+// redundant dots match without following parent directories or symlinks.
+fn script_key(name: &str) -> PathBuf {
+    Path::new(&name.replace('\\', "/").to_ascii_lowercase())
+        .components()
+        .filter(|part| *part != Component::CurDir)
+        .collect()
 }
 
 /// A project script can have an explicit relative Filename or use the

@@ -465,6 +465,41 @@ fn unowned_scripts_cannot_supply_or_override_a_project_binding() {
 }
 
 #[test]
+fn relative_script_paths_keep_the_declared_init_binding() {
+    let dir = project("DBC.Sensor.Init(Bus);");
+    let root = dir.path();
+    let declare = |name: &str| {
+        add_components(
+            root,
+            &format!(
+                r#"<Component Classname="BuiltIn.FuncUser" Name="Root.Left.Init" Filename="{name}"/>
+                   <Component Classname="BuiltIn.Constant" Name="Root.Left.Bus"><Props Type="s32" Value="1"/></Component>"#
+            ),
+        );
+    };
+    for name in ["./Init.m1scr", r".\Init.m1scr", "././INIT.M1SCR"] {
+        declare(name);
+        let out = report(cli(root, PROJECT_ARGS), 0);
+        assert_eq!(out["skipped_scripts"], json!([]));
+        assert_eq!(out["buses"][0]["frames_per_second"], 412.5);
+    }
+
+    fs::create_dir(root.join("Scripts")).unwrap();
+    fs::rename(root.join("Init.m1scr"), root.join("Scripts/Init.m1scr")).unwrap();
+    fs::write(root.join("Init.m1scr"), "DBC.Sensor.Init(2);").unwrap();
+    declare(r".\Scripts/./Init.m1scr");
+    let out = report(cli(root, PROJECT_ARGS), 0);
+    assert_eq!(out["buses"][0]["frames_per_second"], 412.5);
+
+    fs::write(root.join("Scripts/Project.m1prj"), PROJECT).unwrap();
+    let out = report(cli(root, PROJECT_ARGS), 1);
+    assert_eq!(
+        out["skipped_scripts"][0]["reason"],
+        "project script not found"
+    );
+}
+
+#[test]
 fn duplicate_calibration_names_and_scalar_cells_are_invalid_in_either_order() {
     let dir = project("DBC.Sensor.Init(Bench Bus);");
     let a = r#"<Parameter Name="Bench Bus"><Cell Type="s32">1</Cell></Parameter>"#;
