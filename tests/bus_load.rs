@@ -499,3 +499,73 @@ fn duplicate_message_properties_cannot_choose_a_dlc_by_document_order() {
         );
     }
 }
+
+#[test]
+fn nested_projects_and_git_metadata_cannot_supply_a_binding_or_database() {
+    let dir = project("DBC.Sensor.Init(1);");
+    let baseline = report(cli(dir.path(), PROJECT_ARGS), 0);
+    for child in ["Archive", ".git"] {
+        let folder = dir.path().join(child);
+        fs::create_dir(&folder).unwrap();
+        if child == "Archive" {
+            fs::write(folder.join("PROJECT.M1PRJ"), PROJECT).unwrap();
+        }
+        fs::write(folder.join("Sensor.M1DBC"), DBC).unwrap();
+        fs::write(folder.join("Init.M1SCR"), "DBC.Sensor.Init(2);").unwrap();
+    }
+    assert_eq!(report(cli(dir.path(), PROJECT_ARGS), 0), baseline);
+}
+
+#[test]
+fn a_nested_project_never_inherits_the_outer_bus_calibration() {
+    let owner = project("DBC.Sensor.Init(Bench Bus);");
+    let root = owner.path();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    for file in ["Project.m1prj", "Init.m1scr", "Sensor.m1dbc", "load.toml"] {
+        fs::copy(root.join(file), nested.join(file)).unwrap();
+    }
+    let calibration = r#"<Configuration>
+      <Parameter Name="Bench Bus"><Cell Type="s32">1</Cell></Parameter>
+    </Configuration>"#;
+    fs::write(root.join("parameters.m1cfg"), calibration).unwrap();
+    assert!(
+        !report(cli(&nested, PROJECT_ARGS), 1)["unresolved"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    fs::write(nested.join("backup.m1cfg"), "<invalid").unwrap();
+    fs::write(nested.join("PARAMETERS.M1CFG"), calibration).unwrap();
+    assert_eq!(report(cli(&nested, PROJECT_ARGS), 0)["buses"][0]["bus"], 1);
+}
+
+#[test]
+fn a_load_estimate_requires_valid_signal_layouts_even_on_unscheduled_frames() {
+    let dir = project("DBC.Sensor.Init(1);");
+    for (props, problem) in [
+        (
+            r#"Type="u16" StartBit="3F" Length="2" Endian="Little""#,
+            "exceeds",
+        ),
+        (
+            r#"Type="f32" StartBit="0" Length="10" Endian="Little""#,
+            "requires 32 bits",
+        ),
+        (r#"Type="u16" StartBit="0" Length="0""#, "nonzero"),
+    ] {
+        let signal = format!(
+            r#"<Component Classname="BuiltIn.CAN.Signal" Name="Sensor.Diagnostic.Level">
+            <Props {props}/></Component></List>"#
+        );
+        fs::write(
+            dir.path().join("Sensor.m1dbc"),
+            DBC.replace("</List>", &signal),
+        )
+        .unwrap();
+        project_error(
+            dir.path(),
+            &["Sensor.m1dbc", "Sensor.Diagnostic.Level", problem],
+        );
+    }
+}

@@ -137,6 +137,69 @@ pub struct M1Signal {
     pub receiver: String,
 }
 
+/// Physical validity shared by the exporter and the classic CAN load model.
+pub(crate) fn validate_layout(message: &M1Message, signal: &M1Signal) -> Result<(), ExportError> {
+    if !matches!(signal.endian.as_str(), "Little" | "Big") {
+        return Err(ExportError::Invalid(format!(
+            "signal '{}': unsupported Endian '{}'",
+            signal.source_path, signal.endian
+        )));
+    }
+    if !matches!(
+        signal.raw_type.as_str(),
+        "bool" | "u8" | "u16" | "u32" | "u64" | "s8" | "s16" | "s32" | "s64" | "f32" | "f64"
+    ) {
+        return Err(ExportError::Invalid(format!(
+            "signal '{}': unsupported Type '{}'",
+            signal.source_path, signal.raw_type
+        )));
+    }
+    if !signal.scale.is_finite() || !signal.offset.is_finite() {
+        return Err(ExportError::Invalid(format!(
+            "signal '{}': non-finite scaling",
+            signal.source_path
+        )));
+    }
+    let expected_float_width = match signal.raw_type.as_str() {
+        "f32" => Some(32),
+        "f64" => Some(64),
+        _ => None,
+    };
+    if expected_float_width.is_some_and(|width| signal.length != width) {
+        return Err(ExportError::Invalid(format!(
+            "signal '{}': Type {} requires {} bits, got {}",
+            signal.source_path,
+            signal.raw_type,
+            expected_float_width.unwrap(),
+            signal.length
+        )));
+    }
+    let limit = u32::from(message.dlc) * 8;
+    let mut bit = u32::from(signal.start_bit);
+    if signal.length == 0 {
+        return Err(ExportError::Invalid(format!(
+            "signal '{}': Length must be nonzero",
+            signal.source_path
+        )));
+    }
+    for _ in 0..signal.length {
+        if bit >= limit {
+            return Err(ExportError::Invalid(format!(
+                "signal '{}': bit layout exceeds message '{}' DLC {}",
+                signal.source_path, message.source_path, message.dlc
+            )));
+        }
+        bit = if signal.little_endian {
+            bit + 1
+        } else if bit % 8 == 0 {
+            bit + 15
+        } else {
+            bit - 1
+        };
+    }
+    Ok(())
+}
+
 /// Parse the raw bytes of a `.m1dbc`.
 ///
 /// `file_stem` is the source file's name without its extension (e.g.

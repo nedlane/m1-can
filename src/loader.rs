@@ -28,18 +28,14 @@ pub struct GatheredProjectScripts {
 /// Maximum scripts inspected in one project request.
 const MAX_PROJECT_SCRIPTS: usize = 2000;
 
-/// Bound the whole-project work a single request can trigger: error if the
-/// project rooted at `project_path` contains more than
-/// [`MAX_PROJECT_SCRIPTS`] `.m1scr` files. Project inspection calls this first, so an
-/// over-limit project fails fast rather than walking and parsing an unbounded
-/// number of scripts on the single server task. The check is a directory walk
-/// only — no file contents are read — and runs before the project model is
-/// loaded.
-pub fn check_project_script_budget(project_path: &Path) -> Result<(), String> {
-    let Some(root) = project_path.parent() else {
-        return Ok(());
-    };
-    let count = m1_workspace::find_scripts(root).len();
+/// Discover one set of owned inputs for the budget and the inspection.
+pub fn inspect_project(project_path: &Path) -> Result<(Project, GatheredProjectScripts), String> {
+    let path = project_path
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", project_path.display()))?;
+    let dir = path.parent().ok_or("project has no parent directory")?;
+    let files = crate::discovery::discover(dir)?;
+    let count = files.scripts.len();
     if count > MAX_PROJECT_SCRIPTS {
         return Err(format!(
             "project has {count} .m1scr files, which exceeds the {} script per-request limit; \
@@ -47,27 +43,14 @@ pub fn check_project_script_budget(project_path: &Path) -> Result<(), String> {
             MAX_PROJECT_SCRIPTS,
         ));
     }
-    Ok(())
-}
-
-/// Load `project_path` (`Project.m1prj`) and layer in the discovered
-/// `parameters.m1cfg` (parameter types/units) and every `.m1dbc` under the
-/// project directory (CAN signal types/ranges). A malformed `.m1dbc` is skipped
-/// (kept non-fatal, like the CLI) rather than blanking the whole model.
-pub fn load_project_full(project_path: &Path) -> Result<Project, String> {
-    let mut p = Project::load(project_path).map_err(|e| format!("failed to load project: {e}"))?;
-
-    let Some(dir) = project_path.parent() else {
-        return Ok(p);
-    };
-
-    if let Some(cfg) = m1_workspace::find_config_file(dir) {
+    let mut p = Project::load(&path).map_err(|e| format!("failed to load project: {e}"))?;
+    if let Some(cfg) = files.config {
         p = p
             .with_config(&cfg)
             .map_err(|e| format!("config {}: {e}", cfg.display()))?;
     }
 
-    for dbc in m1_workspace::find_dbc_files(dir) {
+    for dbc in files.dbcs {
         let rel = dbc
             .strip_prefix(dir)
             .unwrap_or(&dbc)
@@ -76,18 +59,21 @@ pub fn load_project_full(project_path: &Path) -> Result<Project, String> {
         // A malformed/unreadable DBC must not blank the model — skip just it.
         let _ = p.augment_dbc(&dbc, &rel);
     }
-    Ok(p)
+    Ok((p, gather_all_scripts(files.scripts)))
 }
 
 /// Load the exact DBC layouts once for bus load calculations. A malformed
 /// database must never quietly remove traffic from a budget.
 pub fn load_runtime_model(project_path: &Path) -> Result<crate::CanRuntimeModel, String> {
-    let path = std::path::absolute(project_path).map_err(|e| e.to_string())?;
+    let path = project_path
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", project_path.display()))?;
     let project = Project::load(&path).map_err(|e| format!("failed to load project: {e}"))?;
     let dir = path.parent().ok_or("project has no parent directory")?;
-    let calibration = load_calibration(&project, dir)?;
+    let owned = crate::discovery::discover(dir)?;
+    let calibration = load_calibration(&project, owned.config.as_deref())?;
     let mut files = Vec::new();
-    for dbc in m1_workspace::find_dbc_files(dir) {
+    for dbc in owned.dbcs {
         let relative = dbc.strip_prefix(dir).unwrap_or(&dbc);
         let name = relative
             .to_str()
@@ -99,7 +85,7 @@ pub fn load_runtime_model(project_path: &Path) -> Result<crate::CanRuntimeModel,
         .iter()
         .map(|(path, bytes)| crate::CanDbcSource { path, bytes })
         .collect();
-    let gathered = gather_load_scripts(&project, dir)?;
+    let gathered = gather_load_scripts(&project, dir, owned.scripts)?;
     let mut model = crate::runtime::build_runtime_model(
         &project,
         &gathered.scripts,
@@ -125,13 +111,16 @@ pub fn load_runtime_model(project_path: &Path) -> Result<crate::CanRuntimeModel,
 
 /// The typechecker's config overlay keeps the first cell. For a load
 /// estimate we need a single, unambiguous value from the same XML snapshot.
-fn load_calibration(project: &Project, dir: &Path) -> Result<BTreeMap<String, String>, String> {
+fn load_calibration(
+    project: &Project,
+    path: Option<&Path>,
+) -> Result<BTreeMap<String, String>, String> {
     let mut values = BTreeMap::new();
-    let Some(path) = m1_workspace::find_config_file(dir) else {
+    let Some(path) = path else {
         return Ok(values);
     };
     let error = |reason: String| format!("config {}: {reason}", path.display());
-    let xml = m1_workspace::read_motec_xml(&path).map_err(|e| error(e.to_string()))?;
+    let xml = m1_workspace::read_motec_xml(path).map_err(|e| error(e.to_string()))?;
     let doc = roxmltree::Document::parse(&xml).map_err(|e| error(e.to_string()))?;
     let table = project.symbols();
     for param in doc.descendants().filter(|n| n.has_tag_name("Parameter")) {
@@ -166,7 +155,11 @@ fn load_calibration(project: &Project, dir: &Path) -> Result<BTreeMap<String, St
 /// A project script can have an explicit relative Filename or use the
 /// conventional Root.Group.Function -> Group.Function.m1scr mapping. Match
 /// only paths found by the workspace walker, never open paths from the XML.
-fn gather_load_scripts(project: &Project, root: &Path) -> Result<GatheredProjectScripts, String> {
+fn gather_load_scripts(
+    project: &Project,
+    root: &Path,
+    scripts: Vec<PathBuf>,
+) -> Result<GatheredProjectScripts, String> {
     let mut owners = BTreeMap::new();
     for symbol in project.symbols().iter() {
         if !matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
@@ -193,10 +186,10 @@ fn gather_load_scripts(project: &Project, root: &Path) -> Result<GatheredProject
     }
     if owners.is_empty() {
         // A partial project snapshot may have no function declarations.
-        return Ok(gather_all_scripts(root));
+        return Ok(gather_all_scripts(scripts));
     }
     let mut selected = BTreeMap::new();
-    for path in m1_workspace::find_scripts(root) {
+    for path in scripts {
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let name = relative
             .to_str()
@@ -223,23 +216,10 @@ fn gather_load_scripts(project: &Project, root: &Path) -> Result<GatheredProject
     Ok(read_scripts(files, skipped))
 }
 
-/// Parse every `.m1scr` under the project directory, named by file name (the
-/// key the project uses to map a script to its group/function), matching the
-/// CLI's whole-project pass set.
-pub fn gather_project_scripts(project_path: &Path) -> GatheredProjectScripts {
-    let Some(root) = project_path.parent() else {
-        return GatheredProjectScripts {
-            scripts: Vec::new(),
-            skipped: Vec::new(),
-        };
-    };
-    gather_all_scripts(root)
-}
-
-fn gather_all_scripts(root: &Path) -> GatheredProjectScripts {
+fn gather_all_scripts(scripts: Vec<PathBuf>) -> GatheredProjectScripts {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
-    for path in m1_workspace::find_scripts(root) {
+    for path in scripts {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             skipped.push(ScriptLoadFailure {
                 path: path.to_string_lossy().into_owned(),

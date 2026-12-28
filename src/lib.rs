@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 
 mod can;
 mod config;
+mod discovery;
 pub mod load;
 mod loader;
 mod m1dbc;

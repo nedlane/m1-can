@@ -185,6 +185,14 @@ pub(crate) fn build_runtime_model(
             matches!(resolution, BusResolution::Load(_)),
         )
         .map_err(|error| format!("CAN source `{}`: {error}", source.path))?;
+        if matches!(resolution, BusResolution::Load(_)) {
+            for message in &file.messages {
+                for signal in &message.signals {
+                    crate::m1dbc::validate_layout(message, signal)
+                        .map_err(|e| format!("CAN source `{}`: {e}", source.path))?;
+                }
+            }
+        }
         let module_path = match file.module_paths.as_slice() {
             [path] if !path.is_empty() => path.clone(),
             [] => {

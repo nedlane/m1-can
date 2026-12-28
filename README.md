@@ -113,6 +113,12 @@ standard and an omitted `DLC` as 8. A retune can move a message marked
 `bus_calibrated` to a different bus. The report lists project frames outside
 the schedule in `unscheduled_project_messages`. They contribute no traffic.
 
+Both `inspect` and `load` stop at nested project directories and skip
+Git metadata and descendant symlinks. File extensions and the project marker
+are case-insensitive. Calibration discovery stops before the next enclosing
+project. The load check rejects malformed signal widths, byte order, scale
+and bit positions before estimating traffic.
+
 When the project declares scripts, `load` follows each function's or method's
 `Filename`, or derives `Group.Start.m1scr` from `Root.Group.Start`. It ignores
 unreferenced scripts and lists missing ones in `skipped_scripts`. For partial
