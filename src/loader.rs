@@ -152,6 +152,10 @@ fn load_calibration(
     Ok(values)
 }
 
+fn script_key(name: &str) -> String {
+    name.replace('\\', "/").to_ascii_lowercase()
+}
+
 /// A project script can have an explicit relative Filename or use the
 /// conventional Root.Group.Function -> Group.Function.m1scr mapping. Match
 /// only paths found by the workspace walker, never open paths from the XML.
@@ -177,10 +181,7 @@ fn gather_load_scripts(
             .filename
             .clone()
             .unwrap_or_else(|| format!("{}.m1scr", m1_workspace::strip_root(&symbol.path)));
-        if owners
-            .insert(name.replace('\\', "/"), name.clone())
-            .is_some()
-        {
+        if owners.insert(script_key(&name), name.clone()).is_some() {
             return Err(format!("multiple project functions own script `{name}`"));
         }
     }
@@ -193,8 +194,12 @@ fn gather_load_scripts(
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let name = relative
             .to_str()
-            .and_then(|s| owners.get(&s.replace('\\', "/")))
-            .or_else(|| path.file_name()?.to_str().and_then(|s| owners.get(s)));
+            .and_then(|s| owners.get(&script_key(s)))
+            .or_else(|| {
+                path.file_name()?
+                    .to_str()
+                    .and_then(|s| owners.get(&script_key(s)))
+            });
         if let Some(name) = name
             && selected.insert(name, path).is_some()
         {

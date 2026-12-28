@@ -18,7 +18,7 @@ use crate::can::{
     BusResolution, CanInitDto, CanSkippedScriptDto, binding_from_calls,
     loaded_init_calls_for_paths, registered_dbc_paths,
 };
-use crate::m1dbc::{M1DbcFile, M1Message, M1Signal, parse_m1dbc_with_options};
+use crate::m1dbc::{M1DbcFile, M1Message, M1Signal, ParseMode, parse_m1dbc_with_options};
 
 /// One caller-owned `.m1dbc` snapshot.
 ///
@@ -182,7 +182,10 @@ pub(crate) fn build_runtime_model(
         let file = parse_m1dbc_with_options(
             source.bytes,
             stem,
-            matches!(resolution, BusResolution::Load(_)),
+            match resolution {
+                BusResolution::Load(_) => ParseMode::Load,
+                BusResolution::Inspect => ParseMode::Inspect,
+            },
         )
         .map_err(|error| format!("CAN source `{}`: {error}", source.path))?;
         if matches!(resolution, BusResolution::Load(_)) {

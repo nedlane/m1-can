@@ -35,6 +35,11 @@ pub fn validate_export(file: &M1DbcFile, source: &str) -> Result<(), ExportError
     if let Some(path) = file.duplicate_message_paths.first() {
         return Err(ExportError::Invalid(format!("duplicate message '{path}'")));
     }
+    if let Some(path) = file.orphan_signal_paths.first() {
+        return Err(ExportError::Invalid(format!(
+            "signal '{path}' has no parent message"
+        )));
+    }
     let mut names = HashMap::new();
     let mut ids = HashMap::new();
     for message in &file.messages {

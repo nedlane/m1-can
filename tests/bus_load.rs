@@ -569,3 +569,19 @@ fn a_load_estimate_requires_valid_signal_layouts_even_on_unscheduled_frames() {
         );
     }
 }
+
+#[test]
+fn mixed_case_script_spelling_preserves_the_declared_owner() {
+    let dir = project("DBC.Sensor.Init(1);");
+    let root = dir.path();
+    add_components(
+        root,
+        r#"<Component Classname="BuiltIn.FuncUser" Name="Root.Start" Filename="Init.m1scr"/>"#,
+    );
+    fs::rename(root.join("Init.m1scr"), root.join("INIT.M1SCR")).unwrap();
+    let out = report(cli(root, PROJECT_ARGS), 0);
+    assert_eq!(out["skipped_scripts"], json!([]));
+    fs::create_dir(root.join("Scripts")).unwrap();
+    fs::write(root.join("Scripts/init.m1scr"), "DBC.Sensor.Init(2);").unwrap();
+    project_error(root, &["multiple files", "Init.m1scr"]);
+}

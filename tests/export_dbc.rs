@@ -457,6 +457,10 @@ fn malformed_values_and_unrepresentable_layouts_never_replace_the_export() {
     let message = r#"CANId="123" DLC="8""#;
     let signal = r#"Type="u32" StartBit="0" Length="10""#;
     let mut cases = vec![
+        source_with(message, signal, "").replace("Frame.Value", "Frane.Value"),
+        source_with(message, signal, "").replace("Frame.Value", "Frame."),
+        source_with(message, signal, "").replace(r#"Name="Sample DBC.Frame""#, ""),
+        source_with(message, signal, "").replace(r#"Name="Sample DBC.Frame.Value""#, ""),
         source_with(message, signal, "").replace("</Props>", "</Props><Props/>"),
         source_with(message, signal, "").replace("8\"/>", "8\"/><Props/>"),
         "<other/>".to_string(),
@@ -644,4 +648,17 @@ fn ambiguous_export_names_and_frame_identities_are_rejected() {
             "{result:?}"
         );
     }
+}
+
+#[test]
+fn omitted_signals_identify_the_known_parent_without_a_can_id() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("m1-tools.toml"), CONFIG).unwrap();
+    let source = source_with(r#"DLC="8""#, r#"Length="8""#, "");
+    std::fs::write(root.path().join("src/Sample DBC.m1dbc"), source).unwrap();
+    let result = export_dbc(root.path(), &[]);
+    assert!(result.status.success(), "{result:?}");
+    let report = String::from_utf8(result.stdout).unwrap();
+    assert!(report.contains("signal 'Sample DBC.Frame.Value' (parent message has no CANId)"));
 }

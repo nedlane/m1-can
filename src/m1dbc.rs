@@ -50,9 +50,8 @@ pub struct M1DbcFile {
     pub module_paths: Vec<String>,
     /// Convertible messages in document order, each with its signals attached.
     pub messages: Vec<M1Message>,
-    /// Signals whose exact parent path names no surviving message. The exporter
-    /// continues to drop these as before; the runtime model rejects them because
-    /// silently inventing an owner would corrupt frame layout.
+    /// Signals without a surviving parent message. A known parent with no
+    /// CANId is an explicit export omission, never an unknown message.
     pub orphan_signal_paths: Vec<String>,
     /// Repeated message paths are ambiguous in both export and runtime models.
     pub duplicate_message_paths: Vec<String>,
@@ -212,14 +211,22 @@ pub(crate) fn validate_layout(message: &M1Message, signal: &M1Signal) -> Result<
 /// [`ExportError::Invalid`] if a CAN component is unusable — a numeric attribute
 /// that will not parse, or a message/signal with no `<Props>`.
 pub fn parse_m1dbc(bytes: &[u8], file_stem: &str) -> Result<M1DbcFile, ExportError> {
-    parse_m1dbc_with_options(bytes, file_stem, true)
+    parse_m1dbc_with_options(bytes, file_stem, ParseMode::Export)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseMode {
+    Export,
+    Inspect,
+    Load,
 }
 
 pub(crate) fn parse_m1dbc_with_options(
     bytes: &[u8],
     file_stem: &str,
-    reject_duplicate_props: bool,
+    mode: ParseMode,
 ) -> Result<M1DbcFile, ExportError> {
+    let reject_duplicate_props = mode != ParseMode::Inspect;
     // DIVERGENCE from the Python reference (`raw.decode("cp1252")`, an
     // *unconditional* Windows-1252 decode): `m1_workspace::decode` is UTF-8
     // first with a Windows-1252 fallback. AGENTS.md mandates that every MoTeC
@@ -271,6 +278,15 @@ pub(crate) fn parse_m1dbc_with_options(
     for comp in &components {
         let classname = comp.attribute("Classname").unwrap_or_default();
         let name = comp.attribute("Name").unwrap_or_default();
+
+        if matches!(classname, MSG_CLASS | SIG_CLASS)
+            && (name.split('.').any(|part| part.trim().is_empty())
+                || (classname == SIG_CLASS && !name.contains('.')))
+        {
+            return Err(ExportError::Invalid(format!(
+                "{classname}: missing or incomplete Name '{name}'"
+            )));
+        }
 
         if classname == MSG_CLASS {
             if name.ends_with(INDEPENDENT_SIG_MSG_SUFFIX) {
@@ -340,8 +356,7 @@ pub(crate) fn parse_m1dbc_with_options(
         }
     }
 
-    // Pass 2: attach. Signals naming a message that does not exist (or that was
-    // skipped) are simply dropped — they have nowhere to go in a `.dbc`.
+    // Pass 2: attach, separating intentional omissions from misspelled parents.
     let messages: Vec<M1Message> = messages
         .into_iter()
         .map(|(full_name, mut m)| {
@@ -355,6 +370,16 @@ pub(crate) fn parse_m1dbc_with_options(
         .map(|signal| signal.source_path)
         .collect();
     orphan_signal_paths.sort();
+    if mode == ParseMode::Export {
+        orphan_signal_paths.retain(|path| {
+            if seen_message_paths.contains(parent_name(path)) {
+                skipped.push(format!("signal '{path}' (parent message has no CANId)"));
+                false
+            } else {
+                true
+            }
+        });
+    }
 
     let totals = count_source(&components);
     Ok(M1DbcFile {

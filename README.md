@@ -211,7 +211,9 @@ without regenerating, which is how an export silently goes stale.
 
 Generation and `--check` validate the frame identifier, payload layout,
 byte order, scaling, signal types, names and node identifiers. A malformed
-source fails before the writer replaces a previous export.
+source fails before the writer replaces a previous export. The exporter
+rejects missing names and signals with an unknown parent. When a known
+message has no CAN ID, the report lists its omitted signals as well.
 
 An independent source walk counts convertible messages and signals. The
 `can-dbc` parser checks the generated text against the source model before
