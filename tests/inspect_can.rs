@@ -522,3 +522,29 @@ fn can_rejects_an_over_budget_project() {
     let err = m1_can::inspect(&dir.path().join("Project.m1prj"), None, 200).unwrap_err();
     assert!(err.contains("exceeds"), "unexpected error: {err}");
 }
+
+#[test]
+fn inspection_only_counts_the_selected_projects_scripts_and_messages() {
+    let (_dir, project) = can_fixture();
+    let root = project.parent().unwrap();
+    let before = m1_can::inspect(&project, None, 0).unwrap();
+    for dir in ["child", ".git"] {
+        let path = root.join(dir);
+        std::fs::create_dir(&path).unwrap();
+        if dir == "child" {
+            std::fs::write(path.join("project.M1PRJ"), "<Project/>").unwrap();
+        }
+        std::fs::write(path.join("CAN.CAN Init.m1scr"), "DBC.Alpha.Init(2);").unwrap();
+        std::fs::write(
+            path.join("Extra.M1DBC"),
+            m1dbc("Extra", &[("Sample", 0x111)]),
+        )
+        .unwrap();
+        std::fs::write(path.join("Broken.m1scr"), "if (").unwrap();
+    }
+    let after = m1_can::inspect(&project, None, 0).unwrap();
+    assert_eq!(
+        serde_json::to_value(after).unwrap(),
+        serde_json::to_value(before).unwrap()
+    );
+}

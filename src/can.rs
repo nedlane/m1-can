@@ -611,9 +611,7 @@ pub fn inspect(
     filter: Option<&str>,
     limit: usize,
 ) -> Result<CanOutcome, String> {
-    crate::loader::check_project_script_budget(project_path)?;
-    let project = crate::loader::load_project_full(project_path)?;
-    let gathered = crate::loader::gather_project_scripts(project_path);
+    let (project, gathered) = crate::loader::inspect_project(project_path)?;
     let mut outcome = inspect_loaded(&project, &gathered.scripts, filter, limit);
     outcome
         .skipped_scripts

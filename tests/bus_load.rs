@@ -499,3 +499,66 @@ fn duplicate_message_properties_cannot_choose_a_dlc_by_document_order() {
         );
     }
 }
+
+#[test]
+fn a_nested_revision_cannot_supply_a_declared_init_script() {
+    let dir = project("DBC.Sensor.Init(1);");
+    let root = dir.path();
+    add_components(
+        root,
+        r#"<Component Classname="BuiltIn.FuncUser" Name="Root.Start" Filename="Init.m1scr"/>"#,
+    );
+    let baseline = report(cli(root, PROJECT_ARGS), 0);
+    let nested = root.join("Archive");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("Project.m1prj"), PROJECT).unwrap();
+    fs::write(nested.join("Init.m1scr"), "DBC.Sensor.Init(2);").unwrap();
+    assert_eq!(report(cli(root, PROJECT_ARGS), 0), baseline);
+    fs::write(nested.join("Sensor.m1dbc"), DBC).unwrap();
+    assert_eq!(report(cli(root, PROJECT_ARGS), 0), baseline);
+
+    fs::remove_file(root.join("Init.m1scr")).unwrap();
+    let out = report(cli(root, PROJECT_ARGS), 1);
+    assert_eq!(out["skipped_scripts"][0]["script"], "Init.m1scr");
+    assert_eq!(out["unresolved"][0]["reason"], "no Init call found");
+}
+
+#[test]
+fn nested_projects_and_git_metadata_cannot_supply_a_binding_or_database() {
+    let dir = project("DBC.Sensor.Init(1);");
+    let baseline = report(cli(dir.path(), PROJECT_ARGS), 0);
+    for child in ["Archive", ".git"] {
+        let folder = dir.path().join(child);
+        fs::create_dir(&folder).unwrap();
+        if child == "Archive" {
+            fs::write(folder.join("PROJECT.M1PRJ"), PROJECT).unwrap();
+        }
+        fs::write(folder.join("Sensor.M1DBC"), DBC).unwrap();
+        fs::write(folder.join("Init.M1SCR"), "DBC.Sensor.Init(2);").unwrap();
+    }
+    assert_eq!(report(cli(dir.path(), PROJECT_ARGS), 0), baseline);
+}
+
+#[test]
+fn a_nested_project_never_inherits_the_outer_bus_calibration() {
+    let owner = project("DBC.Sensor.Init(Bench Bus);");
+    let root = owner.path();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    for file in ["Project.m1prj", "Init.m1scr", "Sensor.m1dbc", "load.toml"] {
+        fs::copy(root.join(file), nested.join(file)).unwrap();
+    }
+    let calibration = r#"<Configuration>
+      <Parameter Name="Bench Bus"><Cell Type="s32">1</Cell></Parameter>
+    </Configuration>"#;
+    fs::write(root.join("parameters.m1cfg"), calibration).unwrap();
+    assert!(
+        !report(cli(&nested, PROJECT_ARGS), 1)["unresolved"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    fs::write(nested.join("backup.m1cfg"), "<invalid").unwrap();
+    fs::write(nested.join("PARAMETERS.M1CFG"), calibration).unwrap();
+    assert_eq!(report(cli(&nested, PROJECT_ARGS), 0)["buses"][0]["bus"], 1);
+}
