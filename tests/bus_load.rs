@@ -536,6 +536,29 @@ fn duplicate_message_properties_cannot_choose_a_dlc_by_document_order() {
 }
 
 #[test]
+fn a_nested_revision_cannot_supply_a_declared_init_script() {
+    let dir = project("DBC.Sensor.Init(1);");
+    let root = dir.path();
+    add_components(
+        root,
+        r#"<Component Classname="BuiltIn.FuncUser" Name="Root.Start" Filename="Init.m1scr"/>"#,
+    );
+    let baseline = report(cli(root, PROJECT_ARGS), 0);
+    let nested = root.join("Archive");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("Project.m1prj"), PROJECT).unwrap();
+    fs::write(nested.join("Init.m1scr"), "DBC.Sensor.Init(2);").unwrap();
+    assert_eq!(report(cli(root, PROJECT_ARGS), 0), baseline);
+    fs::write(nested.join("Sensor.m1dbc"), DBC).unwrap();
+    assert_eq!(report(cli(root, PROJECT_ARGS), 0), baseline);
+
+    fs::remove_file(root.join("Init.m1scr")).unwrap();
+    let out = report(cli(root, PROJECT_ARGS), 1);
+    assert_eq!(out["skipped_scripts"][0]["script"], "Init.m1scr");
+    assert_eq!(out["unresolved"][0]["reason"], "no Init call found");
+}
+
+#[test]
 fn nested_projects_and_git_metadata_cannot_supply_a_binding_or_database() {
     let dir = project("DBC.Sensor.Init(1);");
     let baseline = report(cli(dir.path(), PROJECT_ARGS), 0);
