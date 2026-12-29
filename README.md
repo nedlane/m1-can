@@ -120,8 +120,11 @@ project. The load check rejects malformed signal widths, byte order, scale
 and bit positions before estimating traffic.
 
 When the project declares scripts, `load` follows each function's or method's
-`Filename`, or derives `Group.Start.m1scr` from `Root.Group.Start`. It ignores
-unreferenced scripts and lists missing ones in `skipped_scripts`. For partial
+`Filename`, or derives `Group.Start.m1scr` from `Root.Group.Start`. An exact
+match takes precedence. A name that differs only in case must identify a single
+remaining file and declaration. Use a relative path to distinguish scripts
+with the same name in different folders. The check ignores unreferenced
+scripts and lists missing ones in `skipped_scripts`. For partial
 projects with no script declarations, it scans every `.m1scr` under the project.
 
 Bus numbers can come from integer literals, constants and calibrated parameters

@@ -155,10 +155,60 @@ fn load_calibration(
 // Keep the declared spelling for symbol lookup. Compare paths lexically so
 // redundant dots match without following parent directories or symlinks.
 fn script_key(name: &str) -> PathBuf {
-    Path::new(&name.replace('\\', "/").to_ascii_lowercase())
+    Path::new(&name.replace('\\', "/"))
         .components()
         .filter(|part| *part != Component::CurDir)
         .collect()
+}
+
+/// Reserve exact matches before using a case-insensitive fallback. Keep all
+/// declarations in each pass so a second matching file remains an error.
+fn select_scripts<'a>(
+    owners: &'a BTreeMap<PathBuf, String>,
+    root: &Path,
+    mut paths: Vec<PathBuf>,
+) -> Result<BTreeMap<&'a str, PathBuf>, String> {
+    let mut selected = BTreeMap::new();
+    for fold in [false, true] {
+        let key = |path: &Path| {
+            if fold {
+                PathBuf::from(path.as_os_str().to_ascii_lowercase())
+            } else {
+                path.to_owned()
+            }
+        };
+        let mut available = BTreeMap::<_, Vec<_>>::new();
+        for (path, name) in owners {
+            if !selected.contains_key(name.as_str()) {
+                available.entry(key(path)).or_default().push(name.as_str());
+            }
+        }
+        if available.is_empty() {
+            break;
+        }
+        let mut unmatched = Vec::new();
+        for path in paths {
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            let matches = available
+                .get(&key(relative))
+                .or_else(|| available.get(&key(Path::new(path.file_name()?))));
+            let Some(matches) = matches else {
+                unmatched.push(path);
+                continue;
+            };
+            let [name] = matches.as_slice() else {
+                return Err(format!(
+                    "multiple project functions match script `{}`",
+                    relative.display()
+                ));
+            };
+            if selected.insert(*name, path).is_some() {
+                return Err(format!("multiple files match project script `{name}`"));
+            }
+        }
+        paths = unmatched;
+    }
+    Ok(selected)
 }
 
 /// A project script can have an explicit relative Filename or use the
@@ -194,27 +244,11 @@ fn gather_load_scripts(
         // A partial project snapshot may have no function declarations.
         return Ok(gather_all_scripts(scripts));
     }
-    let mut selected = BTreeMap::new();
-    for path in scripts {
-        let relative = path.strip_prefix(root).unwrap_or(&path);
-        let name = relative
-            .to_str()
-            .and_then(|s| owners.get(&script_key(s)))
-            .or_else(|| {
-                path.file_name()?
-                    .to_str()
-                    .and_then(|s| owners.get(&script_key(s)))
-            });
-        if let Some(name) = name
-            && selected.insert(name, path).is_some()
-        {
-            return Err(format!("multiple files match project script `{name}`"));
-        }
-    }
+    let mut selected = select_scripts(&owners, root, scripts)?;
     let mut skipped = Vec::new();
     let mut files = Vec::new();
     for name in owners.values() {
-        if let Some(path) = selected.remove(name) {
+        if let Some(path) = selected.remove(name.as_str()) {
             files.push((name.clone(), path));
         } else {
             skipped.push(ScriptLoadFailure {
@@ -259,5 +293,56 @@ fn read_scripts(
     GatheredProjectScripts {
         scripts: parsed::parse_all(&pairs),
         skipped,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exercise case-sensitive paths even on filesystems that alias their names.
+    #[test]
+    fn distinct_case_variants_keep_their_own_script_and_scope() {
+        let root = Path::new("project");
+        let names = [
+            "Update.m1scr",
+            "update.m1scr",
+            r".\ECU\Start.m1scr",
+            "ECU/start.m1scr",
+        ];
+        let owners = names
+            .map(|name| (script_key(name), name.to_string()))
+            .into_iter()
+            .collect();
+        let mut paths = [
+            "update.m1scr",
+            "ECU/start.m1scr",
+            "ECU/Start.m1scr",
+            "Update.m1scr",
+        ]
+        .map(|path| root.join(path));
+        for _ in 0..2 {
+            let selected = select_scripts(&owners, root, paths.to_vec()).unwrap();
+            assert_eq!(selected.len(), names.len());
+            for name in names {
+                assert_eq!(selected[name], root.join(script_key(name)));
+            }
+            paths.reverse();
+        }
+    }
+
+    #[test]
+    fn qualified_paths_only_fall_back_to_one_unmatched_owner() {
+        let root = Path::new("project");
+        let owners = ["ECU/Init.m1scr", "ECU/init.m1scr"]
+            .map(|name| (script_key(name), name.to_string()))
+            .into_iter()
+            .collect();
+        let folded = root.join("ecu/INIT.M1SCR");
+        let exact = root.join("ECU/Init.m1scr");
+        assert!(select_scripts(&owners, root, vec![folded.clone()]).is_err());
+        let selected = select_scripts(&owners, root, vec![folded.clone(), exact.clone()]).unwrap();
+        assert_eq!(selected["ECU/Init.m1scr"], exact);
+        assert_eq!(selected["ECU/init.m1scr"], folded);
     }
 }

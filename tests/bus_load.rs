@@ -643,3 +643,35 @@ fn mixed_case_script_spelling_preserves_the_declared_owner() {
     fs::write(root.join("Scripts/init.m1scr"), "DBC.Sensor.Init(2);").unwrap();
     project_error(root, &["multiple files", "Init.m1scr"]);
 }
+
+#[test]
+fn exact_script_names_win_before_case_insensitive_fallback() {
+    let dir = project("DBC.Sensor.Init(1);");
+    let root = dir.path();
+    let first =
+        r#"<Component Classname="BuiltIn.FuncUser" Name="Root.One" Filename="Init.m1scr"/>"#;
+    let second =
+        r#"<Component Classname="BuiltIn.FuncUser" Name="Root.Two" Filename="init.m1scr"/>"#;
+    let scripts = root.join("Scripts");
+    fs::create_dir(&scripts).unwrap();
+    fs::write(scripts.join("init.m1scr"), "DBC.Sensor.Init(2);").unwrap();
+    add_components(root, first);
+    let exact = report(cli(root, PROJECT_ARGS), 0);
+    assert_eq!(exact["buses"][0]["frames_per_second"], 412.5);
+
+    add_components(root, &format!("{first}{second}"));
+    let separate = report(cli(root, PROJECT_ARGS), 1);
+    assert_eq!(separate["skipped_scripts"], json!([]));
+    assert_eq!(
+        separate["unresolved"][0]["reason"],
+        "conflicting Init calls"
+    );
+
+    fs::remove_file(scripts.join("init.m1scr")).unwrap();
+    let absent = report(cli(root, PROJECT_ARGS), 1);
+    assert_eq!(absent["skipped_scripts"][0]["script"], "init.m1scr");
+    assert_eq!(absent["buses"][0]["frames_per_second"], 412.5);
+
+    fs::rename(root.join("Init.m1scr"), scripts.join("INIT.M1SCR")).unwrap();
+    project_error(root, &["multiple project functions", "INIT.M1SCR"]);
+}
