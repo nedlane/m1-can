@@ -50,13 +50,10 @@ pub struct M1DbcFile {
     pub module_paths: Vec<String>,
     /// Convertible messages in document order, each with its signals attached.
     pub messages: Vec<M1Message>,
-    /// Signals whose exact parent path names no surviving message. The exporter
-    /// continues to drop these as before; the runtime model rejects them because
-    /// silently inventing an owner would corrupt frame layout.
+    /// Signals without a surviving parent message. A known parent with no
+    /// CANId is an explicit export omission, never an unknown message.
     pub orphan_signal_paths: Vec<String>,
-    /// Repeated exact message paths. Export preserves the reference writer's
-    /// replace-in-place behaviour, while the runtime model rejects the ambiguous
-    /// identity.
+    /// Repeated message paths are ambiguous in both export and runtime models.
     pub duplicate_message_paths: Vec<String>,
     /// One human-readable note per dropped component, in document order.
     pub skipped: Vec<String>,
@@ -139,6 +136,69 @@ pub struct M1Signal {
     pub receiver: String,
 }
 
+/// Physical validity shared by the exporter and the classic CAN load model.
+pub(crate) fn validate_layout(message: &M1Message, signal: &M1Signal) -> Result<(), ExportError> {
+    if !matches!(signal.endian.as_str(), "Little" | "Big") {
+        return Err(ExportError::Invalid(format!(
+            "signal '{}': unsupported Endian '{}'",
+            signal.source_path, signal.endian
+        )));
+    }
+    if !matches!(
+        signal.raw_type.as_str(),
+        "bool" | "u8" | "u16" | "u32" | "u64" | "s8" | "s16" | "s32" | "s64" | "f32" | "f64"
+    ) {
+        return Err(ExportError::Invalid(format!(
+            "signal '{}': unsupported Type '{}'",
+            signal.source_path, signal.raw_type
+        )));
+    }
+    if !signal.scale.is_finite() || !signal.offset.is_finite() {
+        return Err(ExportError::Invalid(format!(
+            "signal '{}': non-finite scaling",
+            signal.source_path
+        )));
+    }
+    let expected_float_width = match signal.raw_type.as_str() {
+        "f32" => Some(32),
+        "f64" => Some(64),
+        _ => None,
+    };
+    if expected_float_width.is_some_and(|width| signal.length != width) {
+        return Err(ExportError::Invalid(format!(
+            "signal '{}': Type {} requires {} bits, got {}",
+            signal.source_path,
+            signal.raw_type,
+            expected_float_width.unwrap(),
+            signal.length
+        )));
+    }
+    let limit = u32::from(message.dlc) * 8;
+    let mut bit = u32::from(signal.start_bit);
+    if signal.length == 0 {
+        return Err(ExportError::Invalid(format!(
+            "signal '{}': Length must be nonzero",
+            signal.source_path
+        )));
+    }
+    for _ in 0..signal.length {
+        if bit >= limit {
+            return Err(ExportError::Invalid(format!(
+                "signal '{}': bit layout exceeds message '{}' DLC {}",
+                signal.source_path, message.source_path, message.dlc
+            )));
+        }
+        bit = if signal.little_endian {
+            bit + 1
+        } else if bit % 8 == 0 {
+            bit + 15
+        } else {
+            bit - 1
+        };
+    }
+    Ok(())
+}
+
 /// Parse the raw bytes of a `.m1dbc`.
 ///
 /// `file_stem` is the source file's name without its extension (e.g.
@@ -151,6 +211,22 @@ pub struct M1Signal {
 /// [`ExportError::Invalid`] if a CAN component is unusable — a numeric attribute
 /// that will not parse, or a message/signal with no `<Props>`.
 pub fn parse_m1dbc(bytes: &[u8], file_stem: &str) -> Result<M1DbcFile, ExportError> {
+    parse_m1dbc_with_options(bytes, file_stem, ParseMode::Export)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseMode {
+    Export,
+    Inspect,
+    Load,
+}
+
+pub(crate) fn parse_m1dbc_with_options(
+    bytes: &[u8],
+    file_stem: &str,
+    mode: ParseMode,
+) -> Result<M1DbcFile, ExportError> {
+    let reject_duplicate_props = mode != ParseMode::Inspect;
     // DIVERGENCE from the Python reference (`raw.decode("cp1252")`, an
     // *unconditional* Windows-1252 decode): `m1_workspace::decode` is UTF-8
     // first with a Windows-1252 fallback. AGENTS.md mandates that every MoTeC
@@ -174,10 +250,18 @@ pub fn parse_m1dbc(bytes: &[u8], file_stem: &str) -> Result<M1DbcFile, ExportErr
     // stream under `<DBC>`, where the two agree; the difference shows only on
     // hand-written input — including this module's own bare-root test fixtures,
     // which is what the wider rule buys.
-    let components: Vec<roxmltree::Node<'_, '_>> = doc
+    let lists: Vec<roxmltree::Node<'_, '_>> = doc
         .descendants()
         .filter(|n| n.has_tag_name("ComponentStream"))
         .flat_map(|cs| cs.children().filter(|n| n.has_tag_name("List")))
+        .collect();
+    if lists.is_empty() {
+        return Err(ExportError::Invalid(
+            "missing ComponentStream/List database structure".to_string(),
+        ));
+    }
+    let components: Vec<_> = lists
+        .into_iter()
         .flat_map(|list| list.children().filter(|n| n.has_tag_name("Component")))
         .collect();
 
@@ -195,6 +279,15 @@ pub fn parse_m1dbc(bytes: &[u8], file_stem: &str) -> Result<M1DbcFile, ExportErr
         let classname = comp.attribute("Classname").unwrap_or_default();
         let name = comp.attribute("Name").unwrap_or_default();
 
+        if matches!(classname, MSG_CLASS | SIG_CLASS)
+            && (name.split('.').any(|part| part.trim().is_empty())
+                || (classname == SIG_CLASS && !name.contains('.')))
+        {
+            return Err(ExportError::Invalid(format!(
+                "{classname}: missing or incomplete Name '{name}'"
+            )));
+        }
+
         if classname == MSG_CLASS {
             if name.ends_with(INDEPENDENT_SIG_MSG_SUFFIX) {
                 skipped.push(format!(
@@ -206,7 +299,7 @@ pub fn parse_m1dbc(bytes: &[u8], file_stem: &str) -> Result<M1DbcFile, ExportErr
             if !seen_message_paths.insert(name) {
                 duplicate_message_paths.push(name.to_string());
             }
-            let props = props_of(*comp, "message", name)?;
+            let props = props_of(*comp, "message", name, reject_duplicate_props)?;
             let Some(can_id) = props.attribute("CANId") else {
                 skipped.push(format!("message '{name}' (no CANId)"));
                 continue;
@@ -248,7 +341,7 @@ pub fn parse_m1dbc(bytes: &[u8], file_stem: &str) -> Result<M1DbcFile, ExportErr
             signals
                 .entry(parent.to_string())
                 .or_default()
-                .push(build_signal(*comp, file_stem)?);
+                .push(build_signal(*comp, file_stem, reject_duplicate_props)?);
         } else {
             if classname == "BuiltIn.CAN.DBC" {
                 module_paths.push(name.to_string());
@@ -263,8 +356,7 @@ pub fn parse_m1dbc(bytes: &[u8], file_stem: &str) -> Result<M1DbcFile, ExportErr
         }
     }
 
-    // Pass 2: attach. Signals naming a message that does not exist (or that was
-    // skipped) are simply dropped — they have nowhere to go in a `.dbc`.
+    // Pass 2: attach, separating intentional omissions from misspelled parents.
     let messages: Vec<M1Message> = messages
         .into_iter()
         .map(|(full_name, mut m)| {
@@ -278,6 +370,16 @@ pub fn parse_m1dbc(bytes: &[u8], file_stem: &str) -> Result<M1DbcFile, ExportErr
         .map(|signal| signal.source_path)
         .collect();
     orphan_signal_paths.sort();
+    if mode == ParseMode::Export {
+        orphan_signal_paths.retain(|path| {
+            if seen_message_paths.contains(parent_name(path)) {
+                skipped.push(format!("signal '{path}' (parent message has no CANId)"));
+                false
+            } else {
+                true
+            }
+        });
+    }
 
     let totals = count_source(&components);
     Ok(M1DbcFile {
@@ -338,9 +440,13 @@ fn count_source(components: &[roxmltree::Node<'_, '_>]) -> SourceCounts {
 }
 
 /// Build one [`M1Signal`] from a `BuiltIn.CAN.Signal` component.
-fn build_signal(comp: roxmltree::Node<'_, '_>, file_stem: &str) -> Result<M1Signal, ExportError> {
+fn build_signal(
+    comp: roxmltree::Node<'_, '_>,
+    file_stem: &str,
+    reject_duplicate_props: bool,
+) -> Result<M1Signal, ExportError> {
     let full_name = comp.attribute("Name").unwrap_or_default();
-    let props = props_of(comp, "signal", full_name)?;
+    let props = props_of(comp, "signal", full_name, reject_duplicate_props)?;
 
     // An absent *or empty* `Type` means u32; a `bool` is one unsigned bit and
     // ignores `Length` entirely.
@@ -400,10 +506,18 @@ fn props_of<'a>(
     comp: roxmltree::Node<'a, '_>,
     kind: &str,
     name: &str,
+    reject_duplicates: bool,
 ) -> Result<roxmltree::Node<'a, 'a>, ExportError> {
-    comp.children()
-        .find(|n| n.has_tag_name("Props"))
-        .ok_or_else(|| ExportError::Invalid(format!("{kind} '{name}': missing <Props>")))
+    let mut props = comp.children().filter(|n| n.has_tag_name("Props"));
+    let first = props
+        .next()
+        .ok_or_else(|| ExportError::Invalid(format!("{kind} '{name}': missing <Props>")))?;
+    if reject_duplicates && props.next().is_some() {
+        return Err(ExportError::Invalid(format!(
+            "{kind} '{name}': multiple <Props> elements"
+        )));
+    }
+    Ok(first)
 }
 
 /// `CANId` / `StartBit` / `Length` are base 16.

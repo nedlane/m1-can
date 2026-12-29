@@ -17,14 +17,17 @@
 //! static value — typically a calibratable Parameter — so nothing can be
 //! proven either way).
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use m1_core::{Kind, Node};
+use m1_core::{Field, Kind, Node};
 use m1_typecheck::parsed::ParsedScript;
 use m1_typecheck::project::Project;
+use m1_typecheck::resolve::{Resolution, Scope, resolve};
 use m1_typecheck::symbols::{CanDirection, SymbolKind};
 use m1_typecheck::typer::path_text;
+use m1_typecheck::types::ValueType;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -310,7 +313,14 @@ fn collect_init_calls(
                 .and_then(|args| args.named_children().into_iter().next())
                 .map(|a| normalise(a.text()))
                 .unwrap_or_default();
-            let arg = resolve_bus(&bus);
+            let arg = match bus.parse::<i64>() {
+                Ok(value) => BusArg {
+                    kind: "literal".to_string(),
+                    value: Some(value),
+                    calibrated: false,
+                },
+                Err(_) => resolve_bus(&bus),
+            };
             out.push((
                 obj.to_string(),
                 CanInitDto {
@@ -354,21 +364,12 @@ fn bus_number(text: &str) -> Option<i64> {
     (f.fract() == 0.0 && f.abs() < i64::MAX as f64).then_some(f as i64)
 }
 
-/// Classify a bus argument: a literal number, else the symbol it names — whose
-/// kind and statically-known value (a constant's `.m1prj` `Value`, a parameter's
-/// `parameters.m1cfg` cell) both come from the loaded project model.
+/// Classify a non-literal bus argument from the loaded project snapshot.
 fn classify_bus(arg: &str, project: &Project) -> BusArg {
     if arg.is_empty() {
         return BusArg {
             kind: "expression".to_string(),
             ..BusArg::default()
-        };
-    }
-    if let Ok(value) = arg.parse::<i64>() {
-        return BusArg {
-            kind: "literal".to_string(),
-            value: Some(value),
-            calibrated: false,
         };
     }
     // A script writes the bus symbol by its tail (`Active Bus`), while the
@@ -397,6 +398,78 @@ fn classify_bus(arg: &str, project: &Project) -> BusArg {
     }
 }
 
+/// Keep inspection and the public runtime snapshot on their established
+/// symbol lookup. Load estimates require script scope and checked calibration.
+#[derive(Clone, Copy)]
+pub(crate) enum BusResolution<'a> {
+    Inspect,
+    Load(&'a BTreeMap<String, String>),
+}
+
+/// A local has no statically proven bus number, even if a project parameter
+/// has the same name. Collect declarations across the script as m1-typecheck
+/// does, including expand variables, without evaluating their initialisers.
+fn script_scope<'p>(project: &'p Project, script: &ParsedScript) -> Scope<'p> {
+    let locals = script
+        .cst
+        .root()
+        .descendants()
+        .filter_map(|node| {
+            let field = match node.kind() {
+                Kind::LocalDeclaration => Field::Name,
+                Kind::ExpandStatement => Field::Variable,
+                _ => return None,
+            };
+            Some((
+                normalise(node.child_by_field(field)?.text()),
+                ValueType::Unknown,
+            ))
+        })
+        .collect();
+    Scope {
+        project: Some(project),
+        group: project.group_for_script(&script.name),
+        fn_symbol: project.function_symbol_for_script(&script.name),
+        locals,
+    }
+}
+
+fn scoped_bus(arg: &str, scope: &Scope<'_>, calibration: &BTreeMap<String, String>) -> BusArg {
+    let unresolved = BusArg {
+        kind: "expression".to_string(),
+        ..BusArg::default()
+    };
+    let head = arg.split('.').next().unwrap_or_default();
+    if head.is_empty() || scope.locals.contains_key(head) {
+        return unresolved;
+    }
+    let Resolution::Symbol(symbol) = resolve(arg, scope) else {
+        return unresolved;
+    };
+    // The symbol index retains only one entry for a repeated path.
+    if let Some(project) = scope.project
+        && project
+            .symbols()
+            .iter()
+            .filter(|s| s.path == symbol.path)
+            .nth(1)
+            .is_some()
+    {
+        return unresolved;
+    }
+    let value = match symbol.kind {
+        SymbolKind::Constant => symbol.static_value.as_deref(),
+        SymbolKind::Parameter => calibration.get(&symbol.path).map(String::as_str),
+        _ => None,
+    }
+    .and_then(bus_number);
+    BusArg {
+        kind: bus_kind_str(symbol.kind).to_string(),
+        value,
+        calibrated: value.is_some() && symbol.kind == SymbolKind::Parameter,
+    }
+}
+
 /// Exact DBC symbol paths registered in the loaded project. A normal loaded
 /// project contains both the `.m1prj` spelling (`DBC.BMU`) and the source DBC
 /// spelling (`BMU`); keeping both is necessary for script alias resolution.
@@ -420,7 +493,7 @@ pub(crate) fn loaded_init_calls(
     scripts: &[ParsedScript],
 ) -> (Vec<(String, CanInitDto)>, Vec<CanSkippedScriptDto>) {
     let dbc_paths = registered_dbc_paths(project);
-    loaded_init_calls_for_paths(project, scripts, &dbc_paths)
+    loaded_init_calls_for_paths(project, scripts, &dbc_paths, BusResolution::Inspect)
 }
 
 /// Resolve Init calls against an explicit set of exact DBC aliases. The runtime
@@ -430,12 +503,12 @@ pub(crate) fn loaded_init_calls_for_paths(
     project: &Project,
     scripts: &[ParsedScript],
     dbc_paths: &[String],
+    resolution: BusResolution<'_>,
 ) -> (Vec<(String, CanInitDto)>, Vec<CanSkippedScriptDto>) {
     // Longest first ensures `DBC.Dash.Init` is matched before `Dash.Init`.
     let mut dbc_paths = dbc_paths.to_vec();
     dbc_paths.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     dbc_paths.dedup();
-    let resolve_bus = |arg: &str| classify_bus(arg, project);
     let mut found = Vec::new();
     let mut skipped_scripts = Vec::new();
     for script in scripts {
@@ -473,6 +546,16 @@ pub(crate) fn loaded_init_calls_for_paths(
             });
             continue;
         }
+        // Most scripts contain no Init call. Build the scope on first use.
+        let scope = OnceCell::new();
+        let resolve_bus = |arg: &str| match resolution {
+            BusResolution::Inspect => classify_bus(arg, project),
+            BusResolution::Load(calibration) => scoped_bus(
+                arg,
+                scope.get_or_init(|| script_scope(project, script)),
+                calibration,
+            ),
+        };
         collect_init_calls(root, &dbc_paths, &script.name, &resolve_bus, &mut found);
     }
     skipped_scripts.sort_by(|a, b| a.script.cmp(&b.script));
@@ -485,21 +568,24 @@ pub(crate) type BusBinding = (Option<String>, String, Option<i64>, bool);
 /// Collapse one module's Init calls into its single usable bus binding. Calls
 /// that disagree keep the module initialised but deliberately unbound.
 pub(crate) fn binding_from_calls(calls: &[CanInitDto]) -> BusBinding {
-    let distinct: BTreeSet<&str> = calls.iter().map(|call| call.bus.as_str()).collect();
-    match distinct.len() {
-        0 => (None, "none".to_string(), None, false),
-        1 => {
-            let call = &calls[0];
-            (
-                Some(call.bus.clone()),
-                call.bus_kind.clone(),
-                call.bus_value,
-                call.bus_calibrated,
-            )
-        }
-        // Disagreeing `Init` calls: no single bus can be assumed.
-        _ => (None, "conflicting-init".to_string(), None, false),
+    let Some((first, rest)) = calls.split_first() else {
+        return (None, "none".to_string(), None, false);
+    };
+    // Identical spellings in different script scopes can name different buses.
+    if rest.iter().any(|call| {
+        call.bus != first.bus
+            || call.bus_kind != first.bus_kind
+            || call.bus_value != first.bus_value
+            || call.bus_calibrated != first.bus_calibrated
+    }) {
+        return (None, "conflicting-init".to_string(), None, false);
     }
+    (
+        Some(first.bus.clone()),
+        first.bus_kind.clone(),
+        first.bus_value,
+        first.bus_calibrated,
+    )
 }
 
 /// Turn a recorded bus argument back into a comparable [`Bus`].
@@ -525,9 +611,7 @@ pub fn inspect(
     filter: Option<&str>,
     limit: usize,
 ) -> Result<CanOutcome, String> {
-    crate::loader::check_project_script_budget(project_path)?;
-    let project = crate::loader::load_project_full(project_path)?;
-    let gathered = crate::loader::gather_project_scripts(project_path);
+    let (project, gathered) = crate::loader::inspect_project(project_path)?;
     let mut outcome = inspect_loaded(&project, &gathered.scripts, filter, limit);
     outcome
         .skipped_scripts

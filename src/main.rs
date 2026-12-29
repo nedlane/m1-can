@@ -1,6 +1,6 @@
 //! `m1-can` CLI: export a repo's MoTeC `.m1dbc` CAN databases as standard
 //! Vector `.dbc` files, verify committed exports, and inspect the bus topology
-//! created by `DBC.<Name>.Init(<bus>)` calls.
+//! created by `DBC.<Name>.Init(<bus>)` calls. Estimate bus load offline.
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,7 +8,7 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(
     name = "m1-can",
-    about = "Inspect MoTeC M1 CAN topology and export .m1dbc databases as Vector .dbc files",
+    about = "Inspect MoTeC M1 CAN topology, estimate bus load and export Vector .dbc files",
     version
 )]
 struct Cli {
@@ -29,6 +29,22 @@ enum Command {
         /// Maximum messages returned; zero means no limit.
         #[arg(long, default_value_t = 200)]
         limit: usize,
+    },
+    /// Estimate classic CAN bus utilisation from a TOML traffic schedule.
+    ///
+    /// Counts three intermission bits per frame. Reports unstuffed load and
+    /// a conservative stuffing bound. Exit 0 for a complete schedule, 1 for
+    /// unresolved traffic or skipped scripts, and 2 for invalid input.
+    Load {
+        /// TOML file with bus bitrates, message rates or periods and virtual devices.
+        #[arg(long)]
+        schedule: PathBuf,
+        /// Resolve [messages] against this project's DBCs, Init calls and calibration.
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Emit the report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Export the repo's MoTeC `.m1dbc` CAN databases as standard Vector `.dbc`
     /// files.
@@ -88,6 +104,19 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let outcome = m1_can::inspect(project, filter.as_deref(), *limit)?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Load {
+            schedule,
+            project,
+            json,
+        } => {
+            let report = m1_can::load::estimate(schedule, project.as_deref())?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{report}");
+            }
+            Ok(ExitCode::from(u8::from(!report.schedule_complete)))
         }
         Command::Export { check } => {
             // The working directory is the input: the `[dbc]` section is found by

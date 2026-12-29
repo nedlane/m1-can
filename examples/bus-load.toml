@@ -1,0 +1,36 @@
+# Synthetic bench network. All bitrates are in bits per second.
+[[buses]]
+bus = 1
+bitrate_bps = 500_000
+
+[[buses]]
+bus = 2
+bitrate_bps = 250_000
+
+[[virtual_messages]]
+device = "Encoder"
+name = "Speed"
+bus = 1
+can_id = 0x120
+format = "standard"
+dlc = 8
+rate_hz = 100
+
+[[virtual_messages]]
+device = "Power supply"
+name = "Status"
+bus = 1
+can_id = 0x18FF0123
+format = "extended"
+dlc = 8
+period_ms = 50
+
+# The same 11-bit identifier is independent on bus 2.
+[[virtual_messages]]
+device = "Clock"
+name = "Heartbeat"
+bus = 2
+can_id = 0x120
+format = "standard"
+dlc = 0
+period_ms = 100

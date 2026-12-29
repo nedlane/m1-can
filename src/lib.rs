@@ -1,5 +1,5 @@
-//! Inspect a MoTeC M1 project's CAN topology and export `.m1dbc` databases as
-//! standard Vector `.dbc` files.
+//! Inspect a MoTeC M1 project's CAN topology, estimate classic CAN bus load
+//! and export `.m1dbc` databases as standard Vector `.dbc` files.
 //!
 //! The crate is split by stage so each half is testable on its own:
 //! - `config` — read the `[dbc]` section of `m1-tools.toml`: which files a
@@ -10,6 +10,7 @@
 //!   output is checked by code this repo did not write.
 //! - `runtime` — expose exact M1 CAN identities and bit layouts to in-process
 //!   evaluators without exposing the parser or writer stages themselves.
+//! - [`load`] estimates bus utilisation from scheduled project and virtual frames.
 //!
 //! Every export stage reports failure with [`ExportError`].
 //!
@@ -24,6 +25,8 @@ use std::path::{Path, PathBuf};
 
 mod can;
 mod config;
+mod discovery;
+pub mod load;
 mod loader;
 mod m1dbc;
 mod roundtrip;
@@ -195,6 +198,8 @@ fn export_pair(pair: &Pair<'_>) -> Result<Outcome, String> {
     let bytes = std::fs::read(pair.src).map_err(|e| format!("{}: {e}", pair.src.display()))?;
     let file = m1dbc::parse_m1dbc(&bytes, pair.source_stem)
         .map_err(|e| format!("{}: {e}", pair.src.display()))?;
+    writer::validate_export(&file, pair.source_stem)
+        .map_err(|e| format!("{}: {e}", pair.src.display()))?;
     let text = writer::write_dbc(&file);
     let target = match pair.scratch {
         Some(dir) => dir.join(format!("{}.dbc", pair.out_stem)),
@@ -202,8 +207,7 @@ fn export_pair(pair: &Pair<'_>) -> Result<Outcome, String> {
     };
     // Check both independent count invariants before replacing a usable export.
     // Parseable output can still contain missing or extra frames/signals.
-    let preflight =
-        roundtrip::roundtrip_counts(&text).map_err(|e| format!("{}: {e}", target.display()))?;
+    let preflight = roundtrip::read(&text).map_err(|e| format!("{}: {e}", target.display()))?;
     let written = (
         file.messages.len(),
         file.messages.iter().map(|m| m.signals.len()).sum::<usize>(),
@@ -212,15 +216,21 @@ fn export_pair(pair: &Pair<'_>) -> Result<Outcome, String> {
         file.totals.convertible_messages,
         file.totals.convertible_signals,
     );
-    if written != source_counts || preflight != written {
+    if written != source_counts || roundtrip::counts(&preflight) != written {
         println!("=== {} ===", pair.out_stem);
         if written != source_counts {
             println!("  !! written .dbc count != convertible source count");
         }
-        if preflight != written {
+        if roundtrip::counts(&preflight) != written {
             println!("  !! round-trip mismatch vs written .dbc");
         }
         println!("  !! existing export preserved; generated counts failed verification");
+        return Ok(Outcome::Mismatch);
+    }
+    if let Err(error) = roundtrip::verify(&preflight, &file) {
+        println!("=== {} ===", pair.out_stem);
+        println!("  !! round-trip semantic mismatch: {error}");
+        println!("  !! existing export preserved");
         return Ok(Outcome::Mismatch);
     }
     write_export(&target, &text)?;
@@ -229,9 +239,15 @@ fn export_pair(pair: &Pair<'_>) -> Result<Outcome, String> {
     // in it: the round-trip is a check on the artifact a consumer will open.
     let written_text =
         m1_workspace::read_text(&target).map_err(|e| format!("{}: {e}", target.display()))?;
-    let round_tripped = roundtrip::roundtrip_counts(&written_text)
-        .map_err(|e| format!("{}: {e}", target.display()))?;
+    let parsed =
+        roundtrip::read(&written_text).map_err(|e| format!("{}: {e}", target.display()))?;
 
+    let round_tripped = roundtrip::counts(&parsed);
+    if let Err(error) = roundtrip::verify(&parsed, &file) {
+        println!("=== {} ===", pair.out_stem);
+        println!("  !! round-trip semantic mismatch: {error}");
+        return Ok(Outcome::Mismatch);
+    }
     let totals = file.totals;
     println!("=== {} ===", pair.out_stem);
     println!(

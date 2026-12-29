@@ -1,7 +1,7 @@
 # m1-can
 
-Inspect a MoTeC M1 project's actual CAN topology, export its `.m1dbc`
-databases as standard Vector `.dbc` files, and tell CI when an export is stale.
+Inspect a MoTeC M1 project's CAN topology, estimate classic CAN bus load
+offline, and export `.m1dbc` databases as standard Vector `.dbc` files.
 
 A `.m1dbc` declares messages but carries no bus. `m1-can inspect` combines the
 databases with the project's `DBC.<Name>.Init(<bus>)` calls and calibration to
@@ -32,6 +32,7 @@ cargo install --git https://github.com/nedlane/m1-can.git --tag <latest>
 
 ```sh
 m1-can inspect --project UQR-EV/01.00/Project.m1prj
+m1-can load --schedule examples/bus-load.toml
 m1-can export           # regenerate the .dbc exports
 m1-can export --check   # CI/hook: are they up to date? (writes nothing)
 ```
@@ -57,6 +58,102 @@ buses, project constants, and parameter values from `parameters.m1cfg`, and
 marks verdicts that depend on calibration because a retune can change them.
 Uninitialised modules and unresolved expressions remain `unknown` rather than
 being guessed.
+
+## Estimating classic CAN load
+
+Run the [synthetic bench network](examples/bus-load.toml) from this checkout.
+It needs no project, CAN interface or captured traffic.
+
+```sh
+cargo run --locked -- load --schedule examples/bus-load.toml
+cargo run --locked -- load --schedule examples/bus-load.toml --json
+```
+
+Bus 1 carries an eight-byte standard frame at 100 Hz and an eight-byte
+extended frame every 50 ms. At 500,000 bit/s that takes 2.744% of the bus
+before stuffing, or at most 3.340% with the stuffing allowance. Bus 2
+reuses the standard ID at a different rate and bitrate.
+
+To budget for a project, use the exact message paths from `inspect`. Put the
+bitrates and timings in a separate file such as `traffic.toml`. You can mix
+project traffic and virtual devices on the same bus.
+
+```toml
+[[buses]]
+bus = 1
+bitrate_bps = 500_000
+
+[messages]
+"Sensor.Value" = { period_ms = 2.5 }
+
+[[virtual_messages]]
+device = "Bench"
+name = "Pulse"
+bus = 1
+can_id = 0x7FF
+format = "standard"
+dlc = 8
+rate_hz = 12.5
+```
+
+```sh
+m1-can inspect --project Project.m1prj --limit 0
+m1-can load --project Project.m1prj --schedule traffic.toml --json
+```
+
+Give each bus a non-negative number and a positive integer bitrate in bit/s.
+For each message, set exactly one positive, finite `rate_hz` or `period_ms`.
+Count each stream once, even if the project also declares a receiver for it.
+The same bus, format and CAN ID cannot appear twice. Virtual devices require
+an 11-bit `standard` or 29-bit `extended` ID and a DLC of 0 to 8 bytes.
+
+Project messages take their ID, format and DLC from the runtime DBC model
+and their bus from `Init`. The M1 reader treats an omitted `IdType` as
+standard and an omitted `DLC` as 8. A retune can move a message marked
+`bus_calibrated` to a different bus. The report lists project frames outside
+the schedule in `unscheduled_project_messages`. They contribute no traffic.
+
+Both `inspect` and `load` stop at nested project directories and skip
+Git metadata and descendant symlinks. File extensions and the project marker
+are case-insensitive. Calibration discovery stops before the next enclosing
+project. The load check rejects malformed signal widths, byte order, scale
+and bit positions before estimating traffic.
+
+When the project declares scripts, `load` follows each function's or method's
+`Filename`, or derives `Group.Start.m1scr` from `Root.Group.Start`. An exact
+match takes precedence. A name that differs only in case must identify a single
+remaining file and declaration. Use a relative path to distinguish scripts
+with the same name in different folders. The check ignores unreferenced
+scripts and lists missing ones in `skipped_scripts`. For partial
+projects with no script declarations, it scans every `.m1scr` under the project.
+
+Bus numbers can come from integer literals, constants and calibrated parameters
+visible to the script. Locals and computed expressions stay unresolved. Use a
+qualified name such as `Root.Bus` if a local shadows a project parameter.
+Duplicate parameter entries (including `Bus` and `Root.Bus` for the same
+parameter), multiple scalar cells, ambiguous script filenames and repeated
+message `<Props>` elements are input errors.
+
+The unstuffed cost is `47 + 8 × DLC` bits for standard frames and
+`67 + 8 × DLC` for extended frames. Both include the three-bit intermission.
+Only the bits from start of frame through the CRC sequence can be stuffed.
+For those `N` bits, the conservative estimate adds `floor((N - 1) / 4)`
+bits. JSON reports that allowance as `max_stuff_bits` and includes it in
+`conservative_bits`. Actual stuffing depends on the frame contents. Multiply
+each frame's cost by its rate, sum by bus, then divide by the bus bitrate to
+get the utilisation fraction.
+
+These totals describe average demand for classic data frames. They exclude
+error frames, retries, remote frames and CAN FD. They cannot predict burst
+latency or guarantee deadlines. Percentages can exceed 100%. There is no
+pass threshold.
+
+`load` exits 0 when it resolves the declared schedule. Exit 1 gives a partial
+report with `schedule_complete` set to false. Check `unresolved` for unknown
+paths, missing bus bindings or missing bitrates, and `skipped_scripts` for
+scripts that may change a binding. Invalid data or unreadable inputs exit 2
+with an error on stderr. With `--json`, exits 0 and 1 write the report to
+stdout, including per-message bit counts and per-bus rates and percentages.
 
 ## Configuration
 
@@ -115,13 +212,17 @@ without regenerating, which is how an export silently goes stale.
 
 ## Self-verification
 
-Every run verifies its own work, so a bad export fails loudly rather than
-shipping:
+Generation and `--check` validate the frame identifier, payload layout,
+byte order, scaling, signal types, names and node identifiers. A malformed
+source fails before the writer replaces a previous export. The exporter
+rejects missing names and signals with an unknown parent. When a known
+message has no CAN ID, the report lists its omitted signals as well.
 
-- the messages and signals **written** must equal the **convertible** count
-  taken by an independent second walk of the source; and
-- re-reading the written file with a **third-party DBC parser** (`can-dbc`) must
-  reproduce those same counts.
+An independent source walk counts convertible messages and signals. The
+`can-dbc` parser checks the generated text against the source model before
+and after writing. The comparison covers identifiers, payload sizes,
+transmitters, receivers, bit fields, signedness, floating-point declarations,
+units and scale factors.
 
 The report names every skipped component and why — the `VECTOR INDEPENDENT SIG
 MSG` container and its orphan signals, a message with no `CANId`, and the file's
@@ -139,6 +240,9 @@ own `BuiltIn.CAN.DBC` metadata component:
 ```
 
 ## Exit codes
+
+The table covers `export`. See [Estimating classic CAN load](#estimating-classic-can-load)
+for the `load` exit codes.
 
 | Code | Meaning |
 | --- | --- |
