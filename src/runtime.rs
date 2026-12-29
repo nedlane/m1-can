@@ -15,10 +15,10 @@ use m1_typecheck::symbols::{CanDirection, Symbol};
 use m1_typecheck::types::{ValueType, primitive_type};
 
 use crate::can::{
-    CanInitDto, CanSkippedScriptDto, binding_from_calls, loaded_init_calls_for_paths,
-    registered_dbc_paths,
+    BusResolution, CanInitDto, CanSkippedScriptDto, binding_from_calls,
+    loaded_init_calls_for_paths, registered_dbc_paths,
 };
-use crate::m1dbc::{M1DbcFile, M1Message, M1Signal, parse_m1dbc};
+use crate::m1dbc::{M1DbcFile, M1Message, M1Signal, parse_m1dbc_with_options};
 
 /// One caller-owned `.m1dbc` snapshot.
 ///
@@ -34,10 +34,20 @@ pub struct CanDbcSource<'a> {
 }
 
 /// Standard 11-bit or extended 29-bit CAN identifier format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CanFrameFormat {
     Standard,
     Extended,
+}
+
+impl CanFrameFormat {
+    pub(crate) fn max_id(self) -> u32 {
+        match self {
+            Self::Standard => 0x7FF,
+            Self::Extended => 0x1FFF_FFFF,
+        }
+    }
 }
 
 /// Signal byte order as declared by M1's `Endian` attribute.
@@ -147,6 +157,15 @@ pub fn runtime_model_loaded(
     scripts: &[ParsedScript],
     sources: &[CanDbcSource<'_>],
 ) -> Result<CanRuntimeModel, String> {
+    build_runtime_model(project, scripts, sources, BusResolution::Inspect)
+}
+
+pub(crate) fn build_runtime_model(
+    project: &Project,
+    scripts: &[ParsedScript],
+    sources: &[CanDbcSource<'_>],
+    resolution: BusResolution<'_>,
+) -> Result<CanRuntimeModel, String> {
     validate_project_can_identities(project)?;
     let mut source_paths = BTreeSet::new();
     let mut module_paths = BTreeSet::new();
@@ -160,8 +179,12 @@ pub fn runtime_model_loaded(
             return Err(format!("duplicate CAN source path `{}`", source.path));
         }
         let stem = source_stem(source.path)?;
-        let file = parse_m1dbc(source.bytes, stem)
-            .map_err(|error| format!("CAN source `{}`: {error}", source.path))?;
+        let file = parse_m1dbc_with_options(
+            source.bytes,
+            stem,
+            matches!(resolution, BusResolution::Load(_)),
+        )
+        .map_err(|error| format!("CAN source `{}`: {error}", source.path))?;
         let module_path = match file.module_paths.as_slice() {
             [path] if !path.is_empty() => path.clone(),
             [] => {
@@ -247,7 +270,7 @@ pub fn runtime_model_loaded(
 
     let init_aliases: Vec<String> = alias_owner.keys().cloned().collect();
     let (init_calls, skipped_scripts) =
-        loaded_init_calls_for_paths(project, scripts, &init_aliases);
+        loaded_init_calls_for_paths(project, scripts, &init_aliases, resolution);
     let mut calls_by_module: Vec<Vec<CanInitDto>> = vec![Vec::new(); parsed.len()];
     for (alias, call) in init_calls {
         let Some(index) = alias_owner.get(&alias) else {
@@ -771,14 +794,15 @@ fn runtime_signal(
 }
 
 fn message_format(source_path: &str, message: &M1Message) -> Result<CanFrameFormat, String> {
-    let (format, maximum) = match message.id_type.as_str() {
-        "Standard" => (CanFrameFormat::Standard, 0x7FF),
-        "Extended" => (CanFrameFormat::Extended, 0x1FFF_FFFF),
+    let format = match message.id_type.as_str() {
+        "Standard" => CanFrameFormat::Standard,
+        "Extended" => CanFrameFormat::Extended,
         other => Err(format!(
             "CAN source `{source_path}` message `{}` has unsupported IdType `{other}`",
             message.source_path
         ))?,
     };
+    let maximum = format.max_id();
     if message.frame_id > maximum {
         return Err(format!(
             "CAN source `{source_path}` message `{}` has CANId 0x{:X}, outside the {} identifier range 0x0..=0x{maximum:X}",

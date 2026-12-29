@@ -1,5 +1,5 @@
-//! Inspect a MoTeC M1 project's CAN topology and export `.m1dbc` databases as
-//! standard Vector `.dbc` files.
+//! Inspect a MoTeC M1 project's CAN topology, estimate classic CAN bus load
+//! and export `.m1dbc` databases as standard Vector `.dbc` files.
 //!
 //! The crate is split by stage so each half is testable on its own:
 //! - `config` — read the `[dbc]` section of `m1-tools.toml`: which files a
@@ -10,6 +10,7 @@
 //!   output is checked by code this repo did not write.
 //! - `runtime` — expose exact M1 CAN identities and bit layouts to in-process
 //!   evaluators without exposing the parser or writer stages themselves.
+//! - [`load`] estimates bus utilisation from scheduled project and virtual frames.
 //!
 //! Every export stage reports failure with [`ExportError`].
 //!
@@ -24,6 +25,8 @@ use std::path::{Path, PathBuf};
 
 mod can;
 mod config;
+mod discovery;
+pub mod load;
 mod loader;
 mod m1dbc;
 mod roundtrip;
